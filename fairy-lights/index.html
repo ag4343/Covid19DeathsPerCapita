@@ -38,7 +38,7 @@ code{font-size:13px;overflow-wrap:anywhere}
 </head>
 <body>
 <main>
-<h1>Still Lights <span class="dim">version 6</span></h1>
+<h1>Still Lights <span class="dim">version 7</span></h1>
 <div id="warn" hidden></div>
 <p id="status" role="status">Not connected</p>
 <div class="row">
@@ -88,7 +88,7 @@ code{font-size:13px;overflow-wrap:anywhere}
 
 <section>
   <h2>Built-in effects</h2>
-  <p class="dim">Play an effect by its number, then try to freeze it. Numbers may be off by one from the LED DMX app.</p>
+  <p class="dim">Play an effect by its number, and slow it down if you like. Effects cannot be fully stopped. Numbers may be off by one from the LED DMX app.</p>
   <div class="row">
     <button id="prev">Previous</button>
     <input type="number" id="effect" min="0" max="210" inputmode="numeric" aria-label="Effect number">
@@ -140,9 +140,11 @@ const BUILT_IN = [
   {name:'All green', colors:['#00ff00'], run:1},
   {name:'Warm white', colors:['#ff9329'], run:1},
 ];
-const defaults = {colors:['#ff0000','#00ff00'], run:1, bright:80, mode:0, speed:0, how:'paint', bulbs:100, effect:null, lastEffect:69, order:[0,1,2], power:null, saved:[]};
+const defaults = {colors:['#ff0000','#00ff00'], run:1, bright:80, mode:0, speed:1, how:'paint', bulbs:100, effect:null, lastEffect:69, order:[0,1,2], power:null, saved:[]};
 let s = {...defaults};
 try { s = {...defaults, ...JSON.parse(localStorage.getItem('still-lights') || '{}')}; } catch {}
+if (s.speed === 0) s.speed = 1;   // 0 was an old "Frozen" setting that the lights ignore
+s.saved.forEach(l => { if (l.speed === 0) l.speed = 1; });
 const store = () => { try { localStorage.setItem('still-lights', JSON.stringify(s)); } catch {} };
 
 /* Commands: 9 bytes, 7B ... BF, as documented by community projects. */
@@ -173,9 +175,7 @@ function colorFrames(list) {
 function lookFrames() {
   const list = s.colors.flatMap(c => Array(s.run).fill(wire(rgb(c))));
   const out = [frames.power(true), frames.bright(s.bright)];
-  // To freeze, let the pattern start first and then stop it.
-  const speed = s.speed === 0 ? [frames.speed(50), 1500, frames.speed(0)] : [frames.speed(s.speed)];
-  if (s.effect !== null) return [...out, frames.effect(s.effect), ...speed];
+  if (s.effect !== null) return [...out, frames.effect(s.effect), frames.speed(s.speed)];
   if (s.colors.length === 1) return [...out, frames.solid(list[0])];
   if (s.how === 'paintAll') {
     return [...out, ...Array.from({length:s.bulbs}, (_, i) => frames.paint(i, list[i % list.length]))];
@@ -189,7 +189,7 @@ function lookFrames() {
     }
     return [...out, frames.solid(base), ...paints];
   }
-  return [...out, ...colorFrames(list), frames.mode(s.mode), ...speed];
+  return [...out, ...colorFrames(list), frames.mode(s.mode), frames.speed(s.speed)];
 }
 
 /* One writer drains the queue, so commands never overlap. A new look replaces an unfinished one. */
@@ -205,13 +205,7 @@ async function drain() {
   if (draining) return;
   draining = true;
   while (queue.length && chr) {
-    const next = queue.shift();
-    if (typeof next === 'number') {   // a pause, ended early if a new look arrives
-      const q = queue;
-      for (let t = 0; t < next && q === queue; t += 50) await sleep(50);
-      continue;
-    }
-    const data = Uint8Array.from(next);
+    const data = Uint8Array.from(queue.shift());
     try {
       if (chr.properties.writeWithoutResponse && chr.writeValueWithoutResponse) await chr.writeValueWithoutResponse(data);
       else await chr.writeValue(data);
@@ -328,7 +322,7 @@ function render() {
     if (s.colors.length < 2) { s.colors = ['#ff0000','#00ff00']; s.run = 1; }
     apply();
   }, s.mode === m)));
-  for (const id of ['speeds','effectSpeeds']) $(id).replaceChildren(...[['Frozen',0],['Slowest',1],['Normal',50]].map(([name, v]) => button(name, () => {
+  for (const id of ['speeds','effectSpeeds']) $(id).replaceChildren(...[['Slowest',1],['Normal',50]].map(([name, v]) => button(name, () => {
     s.speed = v; apply();
   }, s.speed === v)));
   $('methods').replaceChildren(...[['Paint each bulb','paint'],['Paint, method 2','paintAll'],['Styles, method 1','slots'],['Styles, method 2','list']].map(([name, how]) => button(name, () => {
@@ -411,7 +405,7 @@ function finish(found) {
   $('findRun').hidden = true; $('findIntro').hidden = false; $('findDone').hidden = false;
   $('findStart').textContent = 'Run the test again';
   $('findResult').textContent = found ? 'Found it. Christmas will use this from now on.' : 'No match yet. The results below will help work out why.';
-  $('findReport').textContent = ['Version 6', 'Lights: ' + (device?.name || 'unknown'), ...find.log].join('\n');
+  $('findReport').textContent = ['Version 7', 'Lights: ' + (device?.name || 'unknown'), ...find.log].join('\n');
   find = null;
 }
 function tryNext() {
@@ -426,7 +420,7 @@ function tryNext() {
   };
   ask('Test ' + (find.i + 1) + ' of ' + TRIES.length + '. Wait 5 seconds. What do you see?', [
     ['Separate red and green, still', note('separate, still', () => finish(true))],
-    ['Separate red and green, moving', note('separate, moving', () => freeze(0))],
+    ['Separate red and green, moving', note('separate, moving', slowDown)],
     ['Red and green blended', note('blended', tryNext)],
     ['All one color', note('one color', tryNext)],
     ['Other colors', note('other colors', tryNext)],
@@ -434,13 +428,13 @@ function tryNext() {
     ['Stop the test', () => finish(false)],
   ]);
 }
-function freeze(speed) {
-  s.speed = speed; send([frames.speed(speed)]);
-  const name = TRIES[find.i].name + ' at speed ' + speed;
-  ask('Trying to stop the movement. Wait 5 seconds. Are the bulbs still?', [
+function slowDown() {
+  s.speed = 1; send([frames.speed(1)]);
+  const name = TRIES[find.i].name + ' at slowest speed';
+  ask('Slowing it down as far as it goes. Wait 5 seconds. Are the bulbs still?', [
     ['Yes, they are still', () => { find.log.push(name + ': still'); finish(true); }],
-    ['No, still moving', () => { find.log.push(name + ': moving'); speed === 0 ? freeze(1) : tryNext(); }],
-    ['The pattern went away', () => { find.log.push(name + ': pattern lost'); speed === 0 ? freeze(1) : tryNext(); }],
+    ['No, still moving', () => { find.log.push(name + ': moving'); tryNext(); }],
+    ['The pattern went away', () => { find.log.push(name + ': pattern lost'); tryNext(); }],
   ]);
 }
 $('findStart').onclick = () => {
