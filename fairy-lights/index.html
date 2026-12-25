@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Still Lights</title>
+<style>
+:root{color-scheme:dark;--bg:#10201b;--panel:#1a2e27;--line:#37574b;--ink:#f3f1e7;--dim:#adc2b8;--go:#f2c14e}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif}
+main{max-width:560px;margin:auto;padding:20px 16px 60px}
+h1{font-size:28px;margin:0}
+h2{font-size:19px;margin:0 0 10px}
+p{margin:0 0 12px}
+.dim{color:var(--dim);font-size:15px}
+section{border-top:1px solid var(--line);padding:20px 0}
+button,select{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:10px;min-height:46px;padding:8px 14px;cursor:pointer}
+button.main{background:var(--go);border-color:var(--go);color:#241a00;font-weight:650}
+button[aria-pressed=true]{border-color:var(--go);box-shadow:inset 0 0 0 1px var(--go)}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+#status{margin:8px 0 14px;min-height:25px}
+#strip{display:flex;flex-wrap:wrap;gap:12px 14px;padding:22px 0;justify-content:center}
+#strip i{width:16px;height:22px;border-radius:50% 50% 50% 50%/60% 60% 40% 40%;background:var(--c);box-shadow:0 0 14px 2px var(--c)}
+#strip.off i{background:#2b3f37;box-shadow:none}
+.swatch{display:flex;align-items:center;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--panel)}
+.swatch input{width:52px;height:46px;border:0;padding:4px;background:none;cursor:pointer}
+.swatch button{border:0;border-radius:0;padding:8px 14px}
+input[type=range]{width:100%;height:36px;accent-color:var(--go)}
+label{display:block}
+#warn{background:#4a2b16;border-radius:10px;padding:12px 14px;margin:14px 0}
+summary{cursor:pointer;font-size:19px;font-weight:650;min-height:44px}
+code{font-size:13px;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h1>Still Lights</h1>
+<div id="warn" hidden></div>
+<p id="status" role="status">Not connected</p>
+<div class="row">
+  <button id="connect" class="main">Connect lights</button>
+  <button id="on" disabled>On</button>
+  <button id="off" disabled>Off</button>
+</div>
+<button id="any" style="margin-top:10px">My lights aren't in the list</button>
+<div id="strip" aria-hidden="true"></div>
+
+<section>
+  <h2>Looks</h2>
+  <div class="row" id="looks"></div>
+</section>
+
+<section>
+  <h2>Colors</h2>
+  <p class="dim">These repeat along the string, in this order.</p>
+  <div class="row" id="colors"></div>
+  <div class="row" style="margin-top:12px">
+    <button id="add">Add a color</button>
+    <label>Bulbs per color <select id="run"></select></label>
+  </div>
+  <div class="row" style="margin-top:12px">
+    <button id="apply" class="main">Send to lights</button>
+    <button id="save">Save this look</button>
+  </div>
+</section>
+
+<section>
+  <label for="bright"><h2>Brightness <span id="pct"></span></h2></label>
+  <input type="range" id="bright" min="5" max="100" step="5">
+</section>
+
+<section>
+  <details id="setup" open>
+    <summary>First-time setup</summary>
+    <h2 style="margin-top:14px">1. Are the lights holding still?</h2>
+    <p class="dim">Send red and green, then try each style until the colors stay put. The app remembers your choice.</p>
+    <div class="row" id="modes"></div>
+    <h2 style="margin-top:22px">2. Are the colors right?</h2>
+    <p class="dim" id="calText">If red looks green, or anything else is swapped, run this check.</p>
+    <div class="row"><button id="cal">Check colors</button>
+      <span class="row" id="calPick" hidden>
+        <button data-c="0">Red</button><button data-c="1">Green</button><button data-c="2">Blue</button></span></div>
+    <h2 style="margin-top:22px">3. Do On and Off work?</h2>
+    <label>If not, switch this: <select id="power"><option value="a">Type A (LEDDMX-00)</option><option value="b">Type B (LEDDMX-03)</option></select></label>
+    <p class="dim" style="margin-top:18px">Last command sent: <code id="log">none</code></p>
+  </details>
+</section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const SERVICE = 0xffe0, CHAR = 0xffe1, GAP_MS = 40;
+const BUILT_IN = [
+  {name:'Christmas', colors:['#ff0000','#00ff00'], run:1},
+  {name:'Red, green, white', colors:['#ff0000','#00ff00','#ffffff'], run:1},
+  {name:'All red', colors:['#ff0000'], run:1},
+  {name:'All green', colors:['#00ff00'], run:1},
+  {name:'Warm white', colors:['#ff9329'], run:1},
+];
+const defaults = {colors:['#ff0000','#00ff00'], run:1, bright:80, mode:0, order:[0,1,2], power:null, saved:[]};
+let s = {...defaults};
+try { s = {...defaults, ...JSON.parse(localStorage.getItem('still-lights') || '{}')}; } catch {}
+const store = () => { try { localStorage.setItem('still-lights', JSON.stringify(s)); } catch {} };
+
+/* Commands: 9 bytes, 7B ... BF, as documented by community projects. */
+const rgb = hex => [1,3,5].map(i => parseInt(hex.slice(i, i + 2), 16));
+const wire = c => s.order.map(i => c[i]);   // order[i] = channel shown by wire byte i
+const F = 0xff;
+const frames = {
+  power: on => s.power === 'b' ? [0x7b,4,4,on?1:0,F,F,F,F,0xbf] : [0x7b,F,4,on?3:2,F,F,F,F,0xbf],
+  solid: c => [0x7b,F,7,...c,0,F,0xbf],
+  slot: (pos, c, size) => [0x7b,pos,0x0e,0xfd,...c,size,0xbf],
+  mode: m => [0x7b,F,0x13,m,F,F,F,F,0xbf],
+  bright: p => [0x7b,F,1,Math.max(1, Math.round(p * 32 / 100)),p,0,F,F,0xbf],
+};
+function lookFrames() {
+  const list = s.colors.flatMap(c => Array(s.run).fill(wire(rgb(c))));
+  const out = [frames.power(true), frames.bright(s.bright)];
+  if (s.colors.length === 1) return [...out, frames.solid(list[0])];
+  return [...out, ...list.map((c, i) => frames.slot(i + 1, c, list.length)), frames.mode(s.mode)];
+}
+
+/* One writer drains the queue, so commands never overlap. A new look replaces an unfinished one. */
+let device, chr, queue = [], draining = false, lit = true, wanted = false, connecting = false;
+const say = t => { $('status').textContent = t; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function send(list, replace = true) {
+  if (!chr) { say('Connect your lights first.'); return; }
+  queue = replace ? [...list] : [...queue, ...list];
+  drain();
+}
+async function drain() {
+  if (draining) return;
+  draining = true;
+  while (queue.length && chr) {
+    const data = Uint8Array.from(queue.shift());
+    try {
+      if (chr.properties.writeWithoutResponse && chr.writeValueWithoutResponse) await chr.writeValueWithoutResponse(data);
+      else await chr.writeValue(data);
+      $('log').textContent = [...data].map(b => b.toString(16).padStart(2, '0')).join(' ').toUpperCase();
+    } catch (e) {
+      queue = [];
+      say('A command did not go through. Tap Send to lights to try again.');
+    }
+    await sleep(GAP_MS);
+  }
+  draining = false;
+}
+
+async function open() {
+  const server = await device.gatt.connect();
+  chr = await (await server.getPrimaryService(SERVICE)).getCharacteristic(CHAR);
+  say('Connected to ' + (device.name || 'your lights'));
+  buttons();
+  await sleep(200);
+  send(lit ? lookFrames() : [frames.power(false)]);
+}
+async function dropped() {
+  chr = null; queue = []; buttons();
+  if (!wanted || connecting) return;
+  connecting = true;
+  for (let i = 1; i <= 5 && wanted; i++) {
+    say('Connection lost. Reconnecting, try ' + i + ' of 5.');
+    await sleep(i * 1000);
+    if (!wanted) break;
+    try { await open(); connecting = false; buttons(); return; } catch {}
+  }
+  connecting = false; wanted = false; buttons();
+  say('Could not reconnect. Move closer and tap Connect lights.');
+}
+async function connect(all) {
+  if (!navigator.bluetooth) { say('This browser cannot use Bluetooth. See the note above.'); return; }
+  let picked;
+  try {
+    picked = await navigator.bluetooth.requestDevice(all
+      ? {acceptAllDevices:true, optionalServices:[SERVICE]}
+      : {filters:[{namePrefix:'LED'}], optionalServices:[SERVICE]});
+  } catch (e) {
+    say(e.name === 'NotFoundError' ? 'No lights chosen.' : 'Bluetooth error: ' + e.message);
+    return;
+  }
+  if (device !== picked) {
+    device = picked;
+    device.addEventListener('gattserverdisconnected', dropped);
+  }
+  if (!s.power) { s.power = /-03/.test(device.name || '') ? 'b' : 'a'; store(); render(); }
+  connecting = true; buttons(); say('Connecting...');
+  try { await open(); wanted = true; }
+  catch (e) {
+    chr = null; device.gatt.disconnect();
+    say(e.name === 'NotFoundError' ? 'That device does not look like an LED DMX controller.'
+      : 'Could not connect. Fully close the LED DMX app, then try again.');
+  }
+  connecting = false; buttons();
+}
+function buttons() {
+  $('on').disabled = $('off').disabled = !chr;
+  $('connect').disabled = connecting;
+  $('connect').textContent = chr ? 'Disconnect' : 'Connect lights';
+  $('any').hidden = !!chr;
+}
+
+function button(text, fn, pressed) {
+  const b = document.createElement('button');
+  b.textContent = text; b.onclick = fn;
+  if (pressed !== undefined) b.setAttribute('aria-pressed', pressed);
+  return b;
+}
+function preview() {
+  $('strip').replaceChildren(...Array.from({length:24}, (_, i) => {
+    const el = document.createElement('i');
+    el.style.setProperty('--c', s.colors[Math.floor(i / s.run) % s.colors.length]);
+    return el;
+  }));
+  $('strip').className = lit ? '' : 'off';
+}
+function apply() { lit = true; store(); render(); send(lookFrames()); }
+function render() {
+  preview();
+  const same = l => l.run === s.run && l.colors.join() === s.colors.join();
+  $('looks').replaceChildren(...[...BUILT_IN, ...s.saved].map(l => button(l.name, () => {
+    s.colors = [...l.colors]; s.run = l.run; apply();
+  }, same(l))), ...(s.saved.length ? [button('Delete a saved look', () => {
+    const n = prompt('Name of the look to delete:\n' + s.saved.map(l => l.name).join('\n'));
+    if (n) { s.saved = s.saved.filter(l => l.name !== n.trim()); store(); render(); }
+  })] : []));
+  $('colors').replaceChildren(...s.colors.map((c, i) => {
+    const box = document.createElement('div'), inp = document.createElement('input');
+    box.className = 'swatch'; inp.type = 'color'; inp.value = c;
+    inp.setAttribute('aria-label', 'Color ' + (i + 1));
+    inp.oninput = () => { s.colors[i] = inp.value; preview(); };
+    inp.onchange = () => { s.colors[i] = inp.value; store(); render(); };
+    box.append(inp);
+    if (s.colors.length > 1) {
+      const x = button('Remove', () => { s.colors.splice(i, 1); store(); render(); });
+      x.setAttribute('aria-label', 'Remove color ' + (i + 1));
+      box.append(x);
+    }
+    return box;
+  }));
+  $('add').disabled = s.colors.length >= 8;
+  $('run').value = s.run;
+  $('bright').value = s.bright; $('pct').textContent = s.bright + '%';
+  $('power').value = s.power || 'a';
+  $('modes').replaceChildren(...Array.from({length:8}, (_, m) => button('Style ' + (m + 1), () => {
+    s.mode = m;
+    if (s.colors.length < 2) { s.colors = ['#ff0000','#00ff00']; s.run = 1; }
+    apply();
+  }, s.mode === m)));
+}
+
+/* Color check: show wire byte 0, then byte 1, and ask what color appeared. */
+let calSeen = null;
+function calStep() {
+  const c = [0,0,0]; c[calSeen.length] = 255;
+  send([frames.power(true), frames.solid(c)]);
+  $('calText').textContent = calSeen.length ? 'And what color are they now?' : 'What color are the lights now?';
+  [...$('calPick').children].forEach(b => { b.disabled = calSeen.includes(+b.dataset.c); });
+}
+$('cal').onclick = () => {
+  if (!chr) { say('Connect your lights first.'); $('calText').textContent = 'Connect your lights first.'; return; }
+  calSeen = []; $('calPick').hidden = false; calStep();
+};
+$('calPick').onclick = e => {
+  if (!e.target.dataset.c || !calSeen) return;
+  calSeen.push(+e.target.dataset.c);
+  if (calSeen.length < 2) return calStep();
+  s.order = [...calSeen, 3 - calSeen[0] - calSeen[1]];
+  calSeen = null; $('calPick').hidden = true;
+  $('calText').textContent = 'Done. Colors are matched to your lights.';
+  apply();
+};
+
+$('connect').onclick = () => {
+  if (chr) { wanted = false; device.gatt.disconnect(); chr = null; buttons(); say('Disconnected'); }
+  else connect(false);
+};
+$('any').onclick = () => connect(true);
+$('on').onclick = apply;
+$('off').onclick = () => { lit = false; preview(); send([frames.power(false)]); };
+$('apply').onclick = apply;
+$('add').onclick = () => { s.colors.push('#0000ff'); store(); render(); };
+$('save').onclick = () => {
+  const name = (prompt('Name this look') || '').trim();
+  if (!name) return;
+  s.saved = [...s.saved.filter(l => l.name !== name), {name, colors:[...s.colors], run:s.run}];
+  store(); render();
+};
+$('run').append(...[1,2,3,4,5].map(n => new Option(n, n)));
+$('run').onchange = e => { s.run = +e.target.value; store(); render(); };
+$('bright').oninput = e => { s.bright = +e.target.value; $('pct').textContent = s.bright + '%'; };
+$('bright').onchange = () => { store(); if (chr) send([frames.bright(s.bright)], false); };
+$('power').onchange = e => { s.power = e.target.value; store(); };
+if (!navigator.bluetooth) {
+  $('warn').hidden = false;
+  $('warn').textContent = !isSecureContext
+    ? 'Bluetooth only works when this page is opened from an https address.'
+    : /iPhone|iPad|Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1
+    ? 'Safari and Chrome on iPhone cannot use Bluetooth. Install the free Bluefy app from the App Store and open this page inside it.'
+    : 'This browser cannot use Bluetooth. Open this page in Chrome on Android, or in Chrome or Edge on a computer.';
+}
+render(); buttons();
+</script>
+</body>
+</html>
