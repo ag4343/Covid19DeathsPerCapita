@@ -78,6 +78,8 @@ code{font-size:13px;overflow-wrap:anywhere}
     <h2 style="margin-top:14px">1. Are the lights holding still?</h2>
     <p class="dim">Send red and green, then try each style until the colors stay put. The app remembers your choice.</p>
     <div class="row" id="modes"></div>
+    <p class="dim" style="margin-top:14px">Still moving on every style? Change the movement, then try the styles again.</p>
+    <div class="row" id="speeds"></div>
     <h2 style="margin-top:22px">2. Are the colors right?</h2>
     <p class="dim" id="calText">If red looks green, or anything else is swapped, run this check.</p>
     <div class="row"><button id="cal">Check colors</button>
@@ -100,7 +102,7 @@ const BUILT_IN = [
   {name:'All green', colors:['#00ff00'], run:1},
   {name:'Warm white', colors:['#ff9329'], run:1},
 ];
-const defaults = {colors:['#ff0000','#00ff00'], run:1, bright:80, mode:0, order:[0,1,2], power:null, saved:[]};
+const defaults = {colors:['#ff0000','#00ff00'], run:1, bright:80, mode:0, speed:0, order:[0,1,2], power:null, saved:[]};
 let s = {...defaults};
 try { s = {...defaults, ...JSON.parse(localStorage.getItem('still-lights') || '{}')}; } catch {}
 const store = () => { try { localStorage.setItem('still-lights', JSON.stringify(s)); } catch {} };
@@ -114,13 +116,14 @@ const frames = {
   solid: c => [0x7b,F,7,...c,0,F,0xbf],
   slot: (pos, c, size) => [0x7b,pos,0x0e,0xfd,...c,size,0xbf],
   mode: m => [0x7b,F,0x13,m,F,F,F,F,0xbf],
+  speed: v => [0x7b,F,2,v,F,0,F,F,0xbf],
   bright: p => [0x7b,F,1,Math.max(1, Math.round(p * 32 / 100)),p,0,F,F,0xbf],
 };
 function lookFrames() {
   const list = s.colors.flatMap(c => Array(s.run).fill(wire(rgb(c))));
   const out = [frames.power(true), frames.bright(s.bright)];
   if (s.colors.length === 1) return [...out, frames.solid(list[0])];
-  return [...out, ...list.map((c, i) => frames.slot(i + 1, c, list.length)), frames.mode(s.mode)];
+  return [...out, ...list.map((c, i) => frames.slot(i + 1, c, list.length)), frames.mode(s.mode), frames.speed(s.speed)];
 }
 
 /* One writer drains the queue, so commands never overlap. A new look replaces an unfinished one. */
@@ -250,6 +253,9 @@ function render() {
     if (s.colors.length < 2) { s.colors = ['#ff0000','#00ff00']; s.run = 1; }
     apply();
   }, s.mode === m)));
+  $('speeds').replaceChildren(...[['Frozen',0],['Slowest',1],['Normal',50]].map(([name, v]) => button(name, () => {
+    s.speed = v; apply();
+  }, s.speed === v)));
 }
 
 /* Color check: show wire byte 0, then byte 1, and ask what color appeared. */
