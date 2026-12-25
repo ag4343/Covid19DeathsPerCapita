@@ -38,7 +38,7 @@ code{font-size:13px;overflow-wrap:anywhere}
 </head>
 <body>
 <main>
-<h1>Still Lights</h1>
+<h1>Still Lights <span class="dim">version 6</span></h1>
 <div id="warn" hidden></div>
 <p id="status" role="status">Not connected</p>
 <div class="row">
@@ -48,6 +48,24 @@ code{font-size:13px;overflow-wrap:anywhere}
 </div>
 <button id="any" style="margin-top:10px">My lights aren't in the list</button>
 <div id="strip" aria-hidden="true"></div>
+
+<section>
+  <h2>Find red and green</h2>
+  <div id="findIntro">
+    <p class="dim">Tries up to 18 ways to get separate red and green bulbs. Tap what you see, and the app keeps the one that works.</p>
+    <button id="findStart" class="main">Start the test</button>
+  </div>
+  <div id="findRun" hidden>
+    <p id="findAsk" role="status"></p>
+    <div class="row" id="findAnswers"></div>
+  </div>
+  <div id="findDone" hidden>
+    <p id="findResult"></p>
+    <p class="dim">Copy this and send it to Claude:</p>
+    <p><code id="findReport" style="white-space:pre-wrap"></code></p>
+    <button id="findCopy">Copy results</button>
+  </div>
+</section>
 
 <section>
   <h2>Looks</h2>
@@ -155,8 +173,13 @@ function colorFrames(list) {
 function lookFrames() {
   const list = s.colors.flatMap(c => Array(s.run).fill(wire(rgb(c))));
   const out = [frames.power(true), frames.bright(s.bright)];
-  if (s.effect !== null) return [...out, frames.effect(s.effect), frames.speed(s.speed)];
+  // To freeze, let the pattern start first and then stop it.
+  const speed = s.speed === 0 ? [frames.speed(50), 1500, frames.speed(0)] : [frames.speed(s.speed)];
+  if (s.effect !== null) return [...out, frames.effect(s.effect), ...speed];
   if (s.colors.length === 1) return [...out, frames.solid(list[0])];
+  if (s.how === 'paintAll') {
+    return [...out, ...Array.from({length:s.bulbs}, (_, i) => frames.paint(i, list[i % list.length]))];
+  }
   if (s.how === 'paint') {
     // Fill with the first color, then paint only the bulbs that differ.
     const base = list[0], paints = [];
@@ -166,7 +189,7 @@ function lookFrames() {
     }
     return [...out, frames.solid(base), ...paints];
   }
-  return [...out, ...colorFrames(list), frames.mode(s.mode), frames.speed(s.speed)];
+  return [...out, ...colorFrames(list), frames.mode(s.mode), ...speed];
 }
 
 /* One writer drains the queue, so commands never overlap. A new look replaces an unfinished one. */
@@ -182,7 +205,13 @@ async function drain() {
   if (draining) return;
   draining = true;
   while (queue.length && chr) {
-    const data = Uint8Array.from(queue.shift());
+    const next = queue.shift();
+    if (typeof next === 'number') {   // a pause, ended early if a new look arrives
+      const q = queue;
+      for (let t = 0; t < next && q === queue; t += 50) await sleep(50);
+      continue;
+    }
+    const data = Uint8Array.from(next);
     try {
       if (chr.properties.writeWithoutResponse && chr.writeValueWithoutResponse) await chr.writeValueWithoutResponse(data);
       else await chr.writeValue(data);
@@ -289,8 +318,8 @@ function render() {
     }
     return box;
   }));
-  $('add').disabled = s.colors.length >= 8 || (s.how !== 'paint' && (s.colors.length + 1) * s.run > SLOTS);
-  [...$('run').options].forEach(o => { o.disabled = s.how !== 'paint' && s.colors.length * o.value > SLOTS; });
+  $('add').disabled = s.colors.length >= 8 || (!s.how.startsWith('paint') && (s.colors.length + 1) * s.run > SLOTS);
+  [...$('run').options].forEach(o => { o.disabled = !s.how.startsWith('paint') && s.colors.length * o.value > SLOTS; });
   $('run').value = s.run;
   $('bright').value = s.bright; $('pct').textContent = s.bright + '%';
   $('power').value = s.power || 'a';
@@ -302,11 +331,11 @@ function render() {
   for (const id of ['speeds','effectSpeeds']) $(id).replaceChildren(...[['Frozen',0],['Slowest',1],['Normal',50]].map(([name, v]) => button(name, () => {
     s.speed = v; apply();
   }, s.speed === v)));
-  $('methods').replaceChildren(...[['Paint each bulb','paint'],['Styles, method 1','slots'],['Styles, method 2','list']].map(([name, how]) => button(name, () => {
-    if (how !== 'paint' && s.colors.length * s.run > SLOTS) s.run = 1;
+  $('methods').replaceChildren(...[['Paint each bulb','paint'],['Paint, method 2','paintAll'],['Styles, method 1','slots'],['Styles, method 2','list']].map(([name, how]) => button(name, () => {
+    if (!how.startsWith('paint') && s.colors.length * s.run > SLOTS) s.run = 1;
     s.how = how; s.effect = null; apply();
   }, s.how === how)));
-  $('styles').hidden = s.how === 'paint'; $('paintBox').hidden = s.how !== 'paint';
+  $('styles').hidden = s.how.startsWith('paint'); $('paintBox').hidden = !s.how.startsWith('paint');
   $('bulbs').value = s.bulbs; $('effect').value = s.lastEffect;
   $('effectNow').textContent = s.effect === null ? '' : 'Effect ' + s.effect + ' is selected. The picture above does not show effects.';
 }
@@ -367,6 +396,63 @@ if (!navigator.bluetooth) {
     ? 'Safari and Chrome on iPhone cannot use Bluetooth. Install the free Bluefy app from the App Store and open this page inside it.'
     : 'This browser cannot use Bluetooth. Open this page in Chrome on Android, or in Chrome or Edge on a computer.';
 }
+
+/* Guided test: walk through every way of sending red and green and record what the person sees. */
+const TRIES = [{how:'paint', mode:0, name:'Paint 1'}, {how:'paintAll', mode:0, name:'Paint 2'},
+  ...['slots','list'].flatMap((how, h) => [1,0,2,3,4,5,6,7].map(mode => ({how, mode, name:'Method ' + (h + 1) + ' style ' + (mode + 1)})))];
+let find = null;
+function ask(text, answers) {
+  $('findAsk').textContent = text;
+  $('findAnswers').replaceChildren(...answers.map(([label, fn]) => button(label, fn)));
+}
+function finish(found) {
+  if (!found) Object.assign(s, find.before);
+  store(); render();
+  $('findRun').hidden = true; $('findIntro').hidden = false; $('findDone').hidden = false;
+  $('findStart').textContent = 'Run the test again';
+  $('findResult').textContent = found ? 'Found it. Christmas will use this from now on.' : 'No match yet. The results below will help work out why.';
+  $('findReport').textContent = ['Version 6', 'Lights: ' + (device?.name || 'unknown'), ...find.log].join('\n');
+  find = null;
+}
+function tryNext() {
+  find.i++;
+  if (find.i >= TRIES.length) return finish(false);
+  const t = TRIES[find.i];
+  Object.assign(s, {how:t.how, mode:t.mode, speed:50, effect:null, colors:['#ff0000','#00ff00'], run:1});
+  lit = true; render(); send(lookFrames());
+  const note = (text, then) => () => {
+    if (!chr) { say('Connect your lights again, then answer.'); return; }
+    find.log.push(t.name + ': ' + text); then();
+  };
+  ask('Test ' + (find.i + 1) + ' of ' + TRIES.length + '. Wait 5 seconds. What do you see?', [
+    ['Separate red and green, still', note('separate, still', () => finish(true))],
+    ['Separate red and green, moving', note('separate, moving', () => freeze(0))],
+    ['Red and green blended', note('blended', tryNext)],
+    ['All one color', note('one color', tryNext)],
+    ['Other colors', note('other colors', tryNext)],
+    ['Lights off', note('off', tryNext)],
+    ['Stop the test', () => finish(false)],
+  ]);
+}
+function freeze(speed) {
+  s.speed = speed; send([frames.speed(speed)]);
+  const name = TRIES[find.i].name + ' at speed ' + speed;
+  ask('Trying to stop the movement. Wait 5 seconds. Are the bulbs still?', [
+    ['Yes, they are still', () => { find.log.push(name + ': still'); finish(true); }],
+    ['No, still moving', () => { find.log.push(name + ': moving'); speed === 0 ? freeze(1) : tryNext(); }],
+    ['The pattern went away', () => { find.log.push(name + ': pattern lost'); speed === 0 ? freeze(1) : tryNext(); }],
+  ]);
+}
+$('findStart').onclick = () => {
+  if (!chr) { say('Connect your lights first.'); $('status').scrollIntoView({block:'center'}); return; }
+  find = {i:-1, log:[], before:{how:s.how, mode:s.mode, speed:s.speed, effect:s.effect, colors:[...s.colors], run:s.run}};
+  $('findIntro').hidden = true; $('findDone').hidden = true; $('findRun').hidden = false;
+  tryNext();
+};
+$('findCopy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('findReport').textContent); $('findCopy').textContent = 'Copied'; }
+  catch { $('findCopy').textContent = 'Could not copy. Take a screenshot instead.'; }
+};
 render(); buttons();
 </script>
 </body>
