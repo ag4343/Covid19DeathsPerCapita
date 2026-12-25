@@ -28,6 +28,7 @@ button:disabled{opacity:.45;cursor:default}
 .swatch{display:flex;align-items:center;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--panel)}
 .swatch input{width:52px;height:46px;border:0;padding:4px;background:none;cursor:pointer}
 .swatch button{border:0;border-radius:0;padding:8px 14px}
+input[type=number]{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:10px;min-height:46px;width:100px;padding:8px 14px}
 input[type=range]{width:100%;height:36px;accent-color:var(--go)}
 label{display:block}
 #warn{background:#4a2b16;border-radius:10px;padding:12px 14px;margin:14px 0}
@@ -75,13 +76,17 @@ code{font-size:13px;overflow-wrap:anywhere}
 <section>
   <details id="setup" open>
     <summary>First-time setup</summary>
-    <h2 style="margin-top:14px">1. Are the lights holding still?</h2>
-    <p class="dim">Send red and green, then try each style until the colors stay put. The app remembers your choice.</p>
-    <div class="row" id="modes"></div>
-    <p class="dim" style="margin-top:14px">Still moving on every style? Change the movement, then try the styles again.</p>
-    <div class="row" id="speeds"></div>
-    <p class="dim" style="margin-top:14px">Seeing colors you did not pick? Change how colors are sent.</p>
+    <h2 style="margin-top:14px">1. How colors are sent</h2>
     <div class="row" id="methods"></div>
+    <div id="paintBox">
+      <p class="dim" style="margin-top:14px">Sets bulbs one at a time, which takes a few seconds. If the far end of the string is missing the pattern, raise the number of bulbs.</p>
+      <label>Number of bulbs <input type="number" id="bulbs" min="1" max="1000" inputmode="numeric"></label>
+    </div>
+    <div id="styles">
+      <p class="dim" style="margin-top:14px">Try each style, then change the movement.</p>
+      <div class="row" id="modes"></div>
+      <div class="row" id="speeds" style="margin-top:12px"></div>
+    </div>
     <h2 style="margin-top:22px">2. Are the colors right?</h2>
     <p class="dim" id="calText">If red looks green, or anything else is swapped, run this check.</p>
     <div class="row"><button id="cal">Check colors</button>
@@ -104,7 +109,7 @@ const BUILT_IN = [
   {name:'All green', colors:['#00ff00'], run:1},
   {name:'Warm white', colors:['#ff9329'], run:1},
 ];
-const defaults = {colors:['#ff0000','#00ff00'], run:1, bright:80, mode:0, speed:0, method:1, order:[0,1,2], power:null, saved:[]};
+const defaults = {colors:['#ff0000','#00ff00'], run:1, bright:80, mode:0, speed:0, how:'paint', bulbs:100, order:[0,1,2], power:null, saved:[]};
 let s = {...defaults};
 try { s = {...defaults, ...JSON.parse(localStorage.getItem('still-lights') || '{}')}; } catch {}
 const store = () => { try { localStorage.setItem('still-lights', JSON.stringify(s)); } catch {} };
@@ -117,6 +122,7 @@ const frames = {
   power: on => s.power === 'b' ? [0x7b,4,4,on?1:0,F,F,F,F,0xbf] : [0x7b,F,4,on?3:2,F,F,F,F,0xbf],
   solid: c => [0x7b,F,7,...c,0,F,0xbf],
   setSlot: (n, c) => [0x7b,F,7,...c,1,n,0xbf],
+  paint: (i, c) => [0x7c,0,...c,i >> 8,i & 255,F,0xcf],
   clearSlot: n => [0x7b,F,7,0,0,0,2,n,0xbf],
   listSlot: (pos, c, size) => [0x7b,pos,0x0e,0xfd,...c,size,0xbf],
   mode: m => [0x7b,F,0x13,m,F,F,F,F,0xbf],
@@ -125,7 +131,7 @@ const frames = {
 };
 /* Method 1 fills the 25 color slots with whole repeats, so the pattern has no seam, and clears the rest. */
 function colorFrames(list) {
-  if (s.method === 2) return list.map((c, i) => frames.listSlot(i + 1, c, list.length));
+  if (s.how === 'list') return list.map((c, i) => frames.listSlot(i + 1, c, list.length));
   const used = Math.floor(SLOTS / list.length) * list.length;
   return [
     ...Array.from({length:SLOTS}, (_, i) => frames.clearSlot(i + 1)),
@@ -136,6 +142,15 @@ function lookFrames() {
   const list = s.colors.flatMap(c => Array(s.run).fill(wire(rgb(c))));
   const out = [frames.power(true), frames.bright(s.bright)];
   if (s.colors.length === 1) return [...out, frames.solid(list[0])];
+  if (s.how === 'paint') {
+    // Fill with the first color, then paint only the bulbs that differ.
+    const base = list[0], paints = [];
+    for (let i = 0; i < s.bulbs; i++) {
+      const c = list[i % list.length];
+      if (c.join() !== base.join()) paints.push(frames.paint(i, c));
+    }
+    return [...out, frames.solid(base), ...paints];
+  }
   return [...out, ...colorFrames(list), frames.mode(s.mode), frames.speed(s.speed)];
 }
 
@@ -257,8 +272,8 @@ function render() {
     }
     return box;
   }));
-  $('add').disabled = s.colors.length >= 8 || (s.colors.length + 1) * s.run > SLOTS;
-  [...$('run').options].forEach(o => { o.disabled = s.colors.length * o.value > SLOTS; });
+  $('add').disabled = s.colors.length >= 8 || (s.how !== 'paint' && (s.colors.length + 1) * s.run > SLOTS);
+  [...$('run').options].forEach(o => { o.disabled = s.how !== 'paint' && s.colors.length * o.value > SLOTS; });
   $('run').value = s.run;
   $('bright').value = s.bright; $('pct').textContent = s.bright + '%';
   $('power').value = s.power || 'a';
@@ -270,7 +285,12 @@ function render() {
   $('speeds').replaceChildren(...[['Frozen',0],['Slowest',1],['Normal',50]].map(([name, v]) => button(name, () => {
     s.speed = v; apply();
   }, s.speed === v)));
-  $('methods').replaceChildren(...[1,2].map(m => button('Method ' + m, () => { s.method = m; apply(); }, s.method === m)));
+  $('methods').replaceChildren(...[['Paint each bulb','paint'],['Styles, method 1','slots'],['Styles, method 2','list']].map(([name, how]) => button(name, () => {
+    if (how !== 'paint' && s.colors.length * s.run > SLOTS) s.run = 1;
+    s.how = how; apply();
+  }, s.how === how)));
+  $('styles').hidden = s.how === 'paint'; $('paintBox').hidden = s.how !== 'paint';
+  $('bulbs').value = s.bulbs;
 }
 
 /* Color check: show wire byte 0, then byte 1, and ask what color appeared. */
@@ -314,6 +334,7 @@ $('run').append(...[1,2,3,4,5].map(n => new Option(n, n)));
 $('run').onchange = e => { s.run = +e.target.value; store(); render(); };
 $('bright').oninput = e => { s.bright = +e.target.value; $('pct').textContent = s.bright + '%'; };
 $('bright').onchange = () => { store(); if (chr) send([frames.bright(s.bright)], false); };
+$('bulbs').onchange = e => { s.bulbs = Math.min(1000, Math.max(1, Math.round(+e.target.value) || 100)); apply(); };
 $('power').onchange = e => { s.power = e.target.value; store(); };
 if (!navigator.bluetooth) {
   $('warn').hidden = false;
