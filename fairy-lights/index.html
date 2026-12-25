@@ -69,6 +69,19 @@ code{font-size:13px;overflow-wrap:anywhere}
 </section>
 
 <section>
+  <h2>Built-in effects</h2>
+  <p class="dim">Play an effect by its number, then try to freeze it. Numbers may be off by one from the LED DMX app.</p>
+  <div class="row">
+    <button id="prev">Previous</button>
+    <input type="number" id="effect" min="0" max="210" inputmode="numeric" aria-label="Effect number">
+    <button id="next">Next</button>
+    <button id="play">Play</button>
+  </div>
+  <div class="row" id="effectSpeeds" style="margin-top:12px"></div>
+  <p class="dim" id="effectNow" style="margin-top:12px"></p>
+</section>
+
+<section>
   <label for="bright"><h2>Brightness <span id="pct"></span></h2></label>
   <input type="range" id="bright" min="5" max="100" step="5">
 </section>
@@ -109,7 +122,7 @@ const BUILT_IN = [
   {name:'All green', colors:['#00ff00'], run:1},
   {name:'Warm white', colors:['#ff9329'], run:1},
 ];
-const defaults = {colors:['#ff0000','#00ff00'], run:1, bright:80, mode:0, speed:0, how:'paint', bulbs:100, order:[0,1,2], power:null, saved:[]};
+const defaults = {colors:['#ff0000','#00ff00'], run:1, bright:80, mode:0, speed:0, how:'paint', bulbs:100, effect:null, lastEffect:69, order:[0,1,2], power:null, saved:[]};
 let s = {...defaults};
 try { s = {...defaults, ...JSON.parse(localStorage.getItem('still-lights') || '{}')}; } catch {}
 const store = () => { try { localStorage.setItem('still-lights', JSON.stringify(s)); } catch {} };
@@ -126,6 +139,7 @@ const frames = {
   clearSlot: n => [0x7b,F,7,0,0,0,2,n,0xbf],
   listSlot: (pos, c, size) => [0x7b,pos,0x0e,0xfd,...c,size,0xbf],
   mode: m => [0x7b,F,0x13,m,F,F,F,F,0xbf],
+  effect: n => [0x7b,F,3,n,F,F,F,F,0xbf],
   speed: v => [0x7b,F,2,v,F,0,F,F,0xbf],
   bright: p => [0x7b,F,1,Math.max(1, Math.round(p * 32 / 100)),p,0,F,F,0xbf],
 };
@@ -141,6 +155,7 @@ function colorFrames(list) {
 function lookFrames() {
   const list = s.colors.flatMap(c => Array(s.run).fill(wire(rgb(c))));
   const out = [frames.power(true), frames.bright(s.bright)];
+  if (s.effect !== null) return [...out, frames.effect(s.effect), frames.speed(s.speed)];
   if (s.colors.length === 1) return [...out, frames.solid(list[0])];
   if (s.how === 'paint') {
     // Fill with the first color, then paint only the bulbs that differ.
@@ -251,9 +266,11 @@ function preview() {
 function apply() { lit = true; store(); render(); send(lookFrames()); }
 function render() {
   preview();
-  const same = l => l.run === s.run && l.colors.join() === s.colors.join();
+  const same = l => (l.effect ?? null) === s.effect && (s.effect === null || l.speed === s.speed) && l.run === s.run && l.colors.join() === s.colors.join();
   $('looks').replaceChildren(...[...BUILT_IN, ...s.saved].map(l => button(l.name, () => {
-    s.colors = [...l.colors]; s.run = l.run; apply();
+    s.colors = [...l.colors]; s.run = l.run; s.effect = l.effect ?? null;
+    if (s.effect !== null) { s.lastEffect = s.effect; s.speed = l.speed; }
+    apply();
   }, same(l))), ...(s.saved.length ? [button('Delete a saved look', () => {
     const n = prompt('Name of the look to delete:\n' + s.saved.map(l => l.name).join('\n'));
     if (n) { s.saved = s.saved.filter(l => l.name !== n.trim()); store(); render(); }
@@ -278,19 +295,20 @@ function render() {
   $('bright').value = s.bright; $('pct').textContent = s.bright + '%';
   $('power').value = s.power || 'a';
   $('modes').replaceChildren(...Array.from({length:8}, (_, m) => button('Style ' + (m + 1), () => {
-    s.mode = m;
+    s.mode = m; s.effect = null;
     if (s.colors.length < 2) { s.colors = ['#ff0000','#00ff00']; s.run = 1; }
     apply();
   }, s.mode === m)));
-  $('speeds').replaceChildren(...[['Frozen',0],['Slowest',1],['Normal',50]].map(([name, v]) => button(name, () => {
+  for (const id of ['speeds','effectSpeeds']) $(id).replaceChildren(...[['Frozen',0],['Slowest',1],['Normal',50]].map(([name, v]) => button(name, () => {
     s.speed = v; apply();
   }, s.speed === v)));
   $('methods').replaceChildren(...[['Paint each bulb','paint'],['Styles, method 1','slots'],['Styles, method 2','list']].map(([name, how]) => button(name, () => {
     if (how !== 'paint' && s.colors.length * s.run > SLOTS) s.run = 1;
-    s.how = how; apply();
+    s.how = how; s.effect = null; apply();
   }, s.how === how)));
   $('styles').hidden = s.how === 'paint'; $('paintBox').hidden = s.how !== 'paint';
-  $('bulbs').value = s.bulbs;
+  $('bulbs').value = s.bulbs; $('effect').value = s.lastEffect;
+  $('effectNow').textContent = s.effect === null ? '' : 'Effect ' + s.effect + ' is selected. The picture above does not show effects.';
 }
 
 /* Color check: show wire byte 0, then byte 1, and ask what color appeared. */
@@ -322,19 +340,24 @@ $('connect').onclick = () => {
 $('any').onclick = () => connect(true);
 $('on').onclick = apply;
 $('off').onclick = () => { lit = false; preview(); send([frames.power(false)]); };
-$('apply').onclick = apply;
+$('apply').onclick = () => { s.effect = null; apply(); };
+const playEffect = n => { s.effect = s.lastEffect = Math.min(210, Math.max(0, Math.round(n) || 0)); apply(); };
+$('effect').onchange = e => playEffect(+e.target.value);
+$('play').onclick = () => playEffect(+$('effect').value);
+$('prev').onclick = () => playEffect(s.lastEffect - 1);
+$('next').onclick = () => playEffect(s.lastEffect + 1);
 $('add').onclick = () => { s.colors.push('#0000ff'); store(); render(); };
 $('save').onclick = () => {
   const name = (prompt('Name this look') || '').trim();
   if (!name) return;
-  s.saved = [...s.saved.filter(l => l.name !== name), {name, colors:[...s.colors], run:s.run}];
+  s.saved = [...s.saved.filter(l => l.name !== name), {name, colors:[...s.colors], run:s.run, effect:s.effect, speed:s.speed}];
   store(); render();
 };
 $('run').append(...[1,2,3,4,5].map(n => new Option(n, n)));
 $('run').onchange = e => { s.run = +e.target.value; store(); render(); };
 $('bright').oninput = e => { s.bright = +e.target.value; $('pct').textContent = s.bright + '%'; };
 $('bright').onchange = () => { store(); if (chr) send([frames.bright(s.bright)], false); };
-$('bulbs').onchange = e => { s.bulbs = Math.min(1000, Math.max(1, Math.round(+e.target.value) || 100)); apply(); };
+$('bulbs').onchange = e => { s.bulbs = Math.min(1000, Math.max(1, Math.round(+e.target.value) || 100)); s.effect = null; apply(); };
 $('power').onchange = e => { s.power = e.target.value; store(); };
 if (!navigator.bluetooth) {
   $('warn').hidden = false;
